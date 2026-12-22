@@ -1,7 +1,6 @@
 """CPU-only image quality analysis on an already decoded Pillow image."""
 
 import math
-import struct
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 
@@ -9,6 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from visionaudit.image_geometry import display_geometry as _display_geometry
 from visionaudit.quality_models import (
     QualityConfig,
     QualityImageResult,
@@ -20,21 +20,6 @@ from visionaudit.quality_models import (
 
 class _NonFinitePixels(ValueError):
     """Floating-point image contains NaN or infinity."""
-
-
-def _display_geometry(image: Image.Image) -> tuple[int, int, int | None]:
-    # Some decoders (e.g. modern Pillow TIFF) already apply the orientation and
-    # clear its tag when loading. Read the tag after decoding to avoid double swap.
-    try:
-        orientation = image.getexif().get(274)
-    except (OSError, ValueError, SyntaxError, TypeError, IndexError, struct.error):
-        orientation = None
-    if type(orientation) is not int or orientation not in range(1, 9):
-        orientation = None
-    width, height = image.size
-    if orientation in (5, 6, 7, 8):
-        width, height = height, width
-    return width, height, orientation
 
 
 @contextmanager

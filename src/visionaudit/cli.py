@@ -9,9 +9,12 @@ from typing import Annotated
 import typer
 from pydantic import ValidationError
 
+from visionaudit.annotation_models import AnnotationConfig
 from visionaudit.duplicate_models import DuplicateConfig, DuplicateScanResult, SplitConfig
+from visionaudit.extended_models import ExtendedScanResult
 from visionaudit.quality_models import QualityConfig, QualityScanResult
 from visionaudit.scanner import DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PIXELS, scan_dataset
+from visionaudit.statistics import StatisticsConfig
 
 app = typer.Typer(
     help="Audit local computer vision datasets.",
@@ -97,6 +100,34 @@ def scan(
         bool,
         typer.Option("--auto-splits/--no-auto-splits", help="Infer common split directory names"),
     ] = True,
+    annotations: Annotated[
+        str | None, typer.Option("--annotations", help="Object detection format: yolo or coco")
+    ] = None,
+    image_dir: Annotated[str | None, typer.Option(help="Dataset-relative image directory")] = None,
+    label_dir: Annotated[
+        str | None, typer.Option(help="YOLO label directory (default: labels)")
+    ] = None,
+    annotation_file: Annotated[
+        str | None, typer.Option(help="COCO JSON path (default: annotations.json)")
+    ] = None,
+    class_file: Annotated[
+        str | None, typer.Option(help="YOLO class names TXT (one per line)")
+    ] = None,
+    annotation_max_bytes: Annotated[
+        int | None, typer.Option(help="Maximum bytes per annotation file")
+    ] = None,
+    annotation_orientation: Annotated[
+        str | None, typer.Option(help="Coordinate canvas: decoded or display")
+    ] = None,
+    statistics: Annotated[
+        bool, typer.Option("--statistics", help="Compute descriptive dataset statistics")
+    ] = False,
+    min_class_objects: Annotated[
+        int | None, typer.Option(help="Underrepresented class object threshold")
+    ] = None,
+    min_class_proportion: Annotated[
+        float | None, typer.Option(help="Underrepresented class proportion threshold")
+    ] = None,
 ) -> None:
     """Discover and inspect common image formats recursively."""
     overrides = {
@@ -128,36 +159,96 @@ def scan(
         }.items()
         if value is not None
     }
-    if not duplicates and (
-        leakage
-        or duplicate_values
-        or train_prefix
-        or validation_prefix
-        or test_prefix
-        or not auto_splits
-    ):
+    if not duplicates and (leakage or duplicate_values):
         typer.echo("Error: leakage and duplicate configuration require --duplicates.", err=True)
         raise typer.Exit(2)
+    if not (duplicates or statistics) and (
+        train_prefix or validation_prefix or test_prefix or not auto_splits
+    ):
+        typer.echo("Error: split configuration requires --duplicates or --statistics.", err=True)
+        raise typer.Exit(2)
+    if annotations is None and any(
+        v is not None
+        for v in (
+            label_dir,
+            annotation_file,
+            class_file,
+            annotation_max_bytes,
+            annotation_orientation,
+        )
+    ):
+        typer.echo("Error: annotation configuration requires --annotations.", err=True)
+        raise typer.Exit(2)
+    if image_dir is not None and annotations is None and not statistics:
+        typer.echo("Error: --image-dir requires --annotations or --statistics.", err=True)
+        raise typer.Exit(2)
+    if not statistics and (min_class_objects is not None or min_class_proportion is not None):
+        typer.echo("Error: imbalance thresholds require --statistics.", err=True)
+        raise typer.Exit(2)
+    if (
+        annotations == "yolo"
+        and annotation_file is not None
+        or annotations == "coco"
+        and (label_dir is not None or class_file is not None)
+    ):
+        typer.echo("Error: use format-specific annotation paths.", err=True)
+        raise typer.Exit(2)
     duplicate_config = None
-    if duplicates:
-        try:
-            splits = SplitConfig(
-                train=tuple(train_prefix or ()),
-                validation=tuple(validation_prefix or ()),
-                test=tuple(test_prefix or ()),
-                auto_detect=auto_splits,
-            )
+    try:
+        splits = SplitConfig(
+            train=tuple(train_prefix or ()),
+            validation=tuple(validation_prefix or ()),
+            test=tuple(test_prefix or ()),
+            auto_detect=auto_splits,
+        )
+        if duplicates:
             duplicate_config = DuplicateConfig.model_validate(
+                {**duplicate_values, "splits": splits, "leakage": leakage}
+            )
+    except ValidationError as exc:
+        messages = "; ".join(error["msg"] for error in exc.errors())
+        typer.echo(f"Error: invalid duplicate/split configuration: {messages}", err=True)
+        raise typer.Exit(2) from None
+    try:
+        annotation_config = (
+            AnnotationConfig.model_validate(
                 {
-                    **duplicate_values,
-                    "splits": splits,
-                    "leakage": leakage,
+                    k: v
+                    for k, v in {
+                        "format": annotations,
+                        "image_dir": image_dir,
+                        "label_dir": label_dir,
+                        "annotation_file": annotation_file,
+                        "class_file": class_file,
+                        "max_annotation_bytes": annotation_max_bytes,
+                        "coordinate_space": annotation_orientation,
+                    }.items()
+                    if v is not None
                 }
             )
-        except ValidationError as exc:
-            messages = "; ".join(error["msg"] for error in exc.errors())
-            typer.echo(f"Error: invalid duplicate/split configuration: {messages}", err=True)
-            raise typer.Exit(2) from None
+            if annotations is not None
+            else None
+        )
+        statistics_config = (
+            StatisticsConfig.model_validate(
+                {
+                    k: v
+                    for k, v in {
+                        "image_dir": image_dir,
+                        "splits": splits,
+                        "min_class_objects": min_class_objects,
+                        "min_class_proportion": min_class_proportion,
+                    }.items()
+                    if v is not None
+                }
+            )
+            if statistics
+            else None
+        )
+    except ValidationError as exc:
+        messages = "; ".join(error["msg"] for error in exc.errors())
+        typer.echo(f"Error: invalid annotation/statistics configuration: {messages}", err=True)
+        raise typer.Exit(2) from None
     try:
         result = scan_dataset(
             dataset,
@@ -165,6 +256,8 @@ def scan(
             max_file_bytes=max_file_bytes,
             quality=config,
             duplicates=duplicate_config,
+            annotations=annotation_config,
+            statistics=statistics_config,
         )
     except OSError:
         typer.echo("Error: dataset root must be an accessible directory.", err=True)
@@ -229,5 +322,37 @@ def scan(
                 )
         typer.echo("Near-duplicate matches are heuristic; review before taking action.")
         typer.echo("Use --json for hashes, group members, distances and split evidence.")
-    elif not isinstance(result, QualityScanResult):
+    elif not isinstance(result, (QualityScanResult, ExtendedScanResult)):
         typer.echo("Use --json to view per-file metadata.")
+    if isinstance(result, ExtendedScanResult):
+        if result.annotations is not None:
+            annotation_summary = result.annotations.summary
+            typer.echo(f"Annotation format: {result.annotations.config.format}")
+            typer.echo(
+                f"Annotated: {annotation_summary.annotated_images} | Background: "
+                f"{annotation_summary.background_images} | "
+                f"Missing: {annotation_summary.missing_annotations}"
+            )
+            typer.echo(
+                f"Valid records: {annotation_summary.valid_records} | Invalid: "
+                f"{annotation_summary.invalid_records} | "
+                f"Skipped: {annotation_summary.skipped_records}"
+            )
+            if not annotation_summary.coverage_complete:
+                typer.echo("Annotation coverage INCOMPLETE; inspect the issues in JSON.")
+        if result.statistics is not None:
+            stats = result.statistics
+            if not stats.coverage_complete:
+                typer.echo(f"Statistics coverage INCOMPLETE: {stats.scope_issue or 'check report'}")
+            typer.echo(
+                f"Statistics: {stats.total_images} images | {stats.readable_images} readable"
+            )
+            if stats.annotations is not None:
+                objects = stats.annotations
+                typer.echo(
+                    f"Valid objects: {objects.valid_objects} | "
+                    f"Classes: {len(objects.class_frequencies)}"
+                )
+                ratio = objects.imbalance_ratio
+                typer.echo(f"Imbalance ratio: {ratio if ratio is not None else 'undefined'}")
+            typer.echo("Use --json for detailed statistics and class distributions.")

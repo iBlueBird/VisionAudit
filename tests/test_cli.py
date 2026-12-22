@@ -213,3 +213,26 @@ def test_repeatable_explicit_split_prefixes(tmp_path):
     (finding,) = report["leakage_findings"]
     assert finding["left_paths"] == ["one/train-data/a.png", "two/train-data/b.png"]
     assert finding["right_paths"] == ["validation-data/c.png"]
+
+
+def test_annotation_and_statistics_cli(tmp_path):
+    (tmp_path / "images").mkdir()
+    with Image.new("RGB", (80, 80), "red") as im:
+        im.save(tmp_path / "images" / "a.png")
+    (tmp_path / "labels").mkdir()
+    (tmp_path / "labels" / "a.txt").write_text("0 .5 .5 .2 .2")
+    result = runner.invoke(
+        app, ["scan", str(tmp_path), "--annotations", "yolo", "--statistics", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["annotations"]["summary"]["valid_records"] == 1
+    assert report["statistics"]["annotations"]["valid_objects"] == 1
+    only = runner.invoke(app, ["scan", str(tmp_path), "--statistics", "--json"])
+    assert only.exit_code == 0, only.output
+    assert "annotations" not in json.loads(only.stdout)
+    invalid = runner.invoke(
+        app,
+        ["scan", str(tmp_path), "--annotations", "coco", "--annotation-file", "../outside.json"],
+    )
+    assert invalid.exit_code == 2

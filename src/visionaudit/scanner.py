@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from visionaudit.annotation_models import AnnotationConfig, ImageDimensions
 from visionaudit.discovery import discover_files
 from visionaudit.duplicate_models import (
     DuplicateConfig,
@@ -18,6 +19,7 @@ from visionaudit.duplicate_models import (
 )
 from visionaudit.models import DiscoveryIssue, FileStatus, ImageRecord, RecordReason, ScanResult
 from visionaudit.quality_models import QualityConfig, QualityImageResult, QualityScanResult
+from visionaudit.statistics import StatisticsConfig
 
 SUPPORTED_EXTENSIONS = frozenset(
     {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".gif"}
@@ -58,7 +60,8 @@ def _inspect_file(
     max_file_bytes: int,
     quality: QualityConfig | None = None,
     duplicates: DuplicateConfig | None = None,
-) -> tuple[ImageRecord, QualityImageResult | None, ImageHash | None]:
+    annotations: AnnotationConfig | None = None,
+) -> tuple[ImageRecord, QualityImageResult | None, ImageHash | None, ImageDimensions | None]:
     relative_path = path.relative_to(root).as_posix()
     extension = path.suffix.lower()
     size_bytes: int | None = None
@@ -67,10 +70,11 @@ def _inspect_file(
     height: int | None = None
     quality_result: QualityImageResult | None = None
     hash_result: ImageHash | None = None
+    annotation_dimensions: ImageDimensions | None = None
 
     def record(
         status: FileStatus, reason: RecordReason | None = None
-    ) -> tuple[ImageRecord, QualityImageResult | None, ImageHash | None]:
+    ) -> tuple[ImageRecord, QualityImageResult | None, ImageHash | None, ImageDimensions | None]:
         observation = ImageRecord(
             relative_path=relative_path,
             extension=extension,
@@ -82,8 +86,8 @@ def _inspect_file(
             reason=reason,
         )
         if status == FileStatus.READABLE:
-            return observation, quality_result, hash_result
-        return observation, None, None
+            return observation, quality_result, hash_result, annotation_dimensions
+        return observation, None, None, None
 
     # Stat without following links; never open unsupported extensions.
     try:
@@ -139,6 +143,13 @@ def _inspect_file(
                 if image.format != image_format or image.size != (width, height):
                     return record(FileStatus.SKIPPED, RecordReason.FILE_CHANGED)
                 image.load()
+                if annotations is not None:
+                    from visionaudit.image_geometry import display_geometry
+
+                    iw, ih = image.size
+                    if annotations.coordinate_space == "display":
+                        iw, ih, _ = display_geometry(image)
+                    annotation_dimensions = ImageDimensions(width=iw, height=ih)
                 if quality is not None:
                     # Do not import the quality module in metadata-only mode.
                     from visionaudit.quality import analyze_quality
@@ -192,6 +203,8 @@ def scan_dataset(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     quality: QualityConfig | None = None,
     duplicates: DuplicateConfig | None = None,
+    annotations: AnnotationConfig | None = None,
+    statistics: StatisticsConfig | None = None,
 ) -> ScanResult:
     """Recursively scan a local directory; never mutate or upload its files."""
     _positive_limit("max_pixels", max_pixels)
@@ -200,6 +213,15 @@ def scan_dataset(
         raise TypeError("quality must be a QualityConfig or None")
     if duplicates is not None and not isinstance(duplicates, DuplicateConfig):
         raise TypeError("duplicates must be a DuplicateConfig or None")
+    if annotations is not None and not isinstance(annotations, AnnotationConfig):
+        raise TypeError("annotations must be an AnnotationConfig or None")
+    if statistics is not None and not isinstance(statistics, StatisticsConfig):
+        raise TypeError("statistics must be a StatisticsConfig or None")
+    if statistics is not None:
+        if annotations is not None and statistics.image_dir not in (None, annotations.image_dir):
+            raise ValueError("statistics and annotations must use the same image directory")
+        if duplicates is not None and statistics.splits not in (None, duplicates.splits):
+            raise ValueError("statistics and duplicate split configurations must agree")
     try:
         dataset = Path(root).expanduser().resolve(strict=True)
     except (RuntimeError, ValueError) as exc:
@@ -211,16 +233,21 @@ def scan_dataset(
     records: list[ImageRecord] = []
     quality_records: list[QualityImageResult] = []
     hashes: list[ImageHash] = []
+    dimensions: dict[str, ImageDimensions] = {}
     for path in discover_files(dataset, issues):
-        observation, measurement, image_hash = _inspect_file(
-            path, dataset, max_pixels, max_file_bytes, quality, duplicates
+        observation, measurement, image_hash, canvas = _inspect_file(
+            path, dataset, max_pixels, max_file_bytes, quality, duplicates, annotations
         )
         records.append(observation)
         if measurement is not None:
             quality_records.append(measurement)
         if image_hash is not None:
             hashes.append(image_hash)
+        if canvas is not None:
+            dimensions[observation.relative_path] = canvas
     base = ScanResult(records=tuple(records), discovery_issues=tuple(issues))
+    result: ScanResult = base
+    analysis = None
     if duplicates is not None:
         from visionaudit.duplicates import analyze_duplicates
 
@@ -231,21 +258,64 @@ def scan_dataset(
             discovery_issue_count=len(base.discovery_issues),
         )
         if quality is not None:
-            return QualityDuplicateScanResult(
+            result = QualityDuplicateScanResult(
                 records=base.records,
                 discovery_issues=base.discovery_issues,
                 quality_config=quality,
                 quality_records=tuple(quality_records),
                 duplicates=analysis,
             )
-        return DuplicateScanResult(
-            records=base.records, discovery_issues=base.discovery_issues, duplicates=analysis
-        )
-    if quality is not None:
-        return QualityScanResult(
+        else:
+            result = DuplicateScanResult(
+                records=base.records, discovery_issues=base.discovery_issues, duplicates=analysis
+            )
+    elif quality is not None:
+        result = QualityScanResult(
             records=base.records,
             discovery_issues=base.discovery_issues,
             quality_config=quality,
             quality_records=tuple(quality_records),
         )
-    return base
+    if annotations is None and statistics is None:
+        return result
+
+    from visionaudit.annotations import validate_annotations
+    from visionaudit.extended_models import (
+        DuplicateExtendedScanResult,
+        ExtendedScanResult,
+        QualityDuplicateExtendedScanResult,
+        QualityExtendedScanResult,
+    )
+    from visionaudit.statistics import calculate_statistics
+
+    annotation_report = (
+        validate_annotations(dataset, base, annotations, dimensions) if annotations else None
+    )
+    statistics_report = (
+        calculate_statistics(
+            base,
+            statistics,
+            annotation_report,
+            duplicates.splits if duplicates is not None else None,
+            root=dataset,
+        )
+        if statistics is not None
+        else None
+    )
+    fields = dict(
+        records=base.records,
+        discovery_issues=base.discovery_issues,
+        annotations=annotation_report,
+        statistics=statistics_report,
+    )
+    if quality is not None:
+        fields.update(quality_config=quality, quality_records=tuple(quality_records))
+    if analysis is not None:
+        fields.update(duplicates=analysis)
+    if quality is not None and analysis is not None:
+        return QualityDuplicateExtendedScanResult(**fields)
+    if quality is not None:
+        return QualityExtendedScanResult(**fields)
+    if analysis is not None:
+        return DuplicateExtendedScanResult(**fields)
+    return ExtendedScanResult(**fields)

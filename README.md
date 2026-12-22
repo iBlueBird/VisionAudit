@@ -5,7 +5,8 @@
 VisionAudit is an independent open-source toolkit by [BlueBird](https://github.com/iBlueBird).
 VisionAudit scans local image dataset directories and reports basic metadata, file readability,
 skipped paths, optional first-frame image quality measurements, and opt-in exact/heuristic
-duplicate and cross-split leakage evidence. More advanced audits are planned.
+duplicate and cross-split leakage evidence, plus optional object detection annotation
+validation and descriptive dataset statistics. More advanced audits are planned.
 
 For AI engineers, researchers and developers, checking files before training helps catch
 corrupt inputs and avoid wasting compute on unreadable images.
@@ -247,10 +248,156 @@ not whether all filesystem paths were inspected. Unknown assignments and skipped
 never evidence of no leakage. The summary includes the discovery issue count. Non-finite float
 image data may fail pHash while still permitting exact SHA-256 evidence.
 
+## Optional object detection annotation validation
+
+```bash
+visionaudit scan ./dataset --annotations yolo
+visionaudit scan ./dataset --annotations yolo --class-file classes.txt --statistics --json
+visionaudit scan ./dataset --annotations coco --annotation-file annotations.json --statistics
+visionaudit scan ./dataset --quality --duplicates --annotations yolo --statistics
+```
+
+Choose `--annotations yolo` or `--annotations coco` explicitly. Only axis-aligned detection boxes
+are validated: no segmentation, polygons, pose estimation, oriented boxes or semantic accuracy
+checks. Annotation validation never corrects, moves or deletes the original files.
+
+### YOLO
+
+Default directory mapping:
+
+```text
+dataset/
+├── images/
+│   ├── train/scene/frame.jpg
+│   └── test/background.png
+├── labels/
+│   ├── train/scene/frame.txt
+│   └── test/background.txt
+└── classes.txt  # optional, one class name per line, ID starts at 0
+```
+
+Each nonblank line must contain exactly five fields: nonnegative integer class ID, normalized
+center X, center Y, width and height. Numeric coordinates must be finite, centers strictly between 0 and 1 for positive-area boxes, dimensions positive and no
+greater than one, and all derived edges inside the normalized image. Only a few
+floating-point ULPs are tolerated for edge roundoff; even tiny positive boxes cannot
+start outside the frame. Repeated identical numeric
+records after the first valid record are invalid. Extra numeric fields are unsupported
+rather than guessed as another annotation format. An inspected empty/whitespace-only label
+is a valid background image. Missing files, orphan labels, and ambiguous stems (e.g.
+`foo.jpg` and `foo.png` sharing one label path) are explicitly reported. The full nested
+relative stem must match; no basename guessing.
+
+Use `--image-dir pictures --label-dir labels` to change the mapping. The optional
+`--class-file classes.txt` is a dataset-relative UTF-8 text file, one name per ID, starting at
+zero; nonempty lines are required to avoid silently shifting IDs. A missing or invalid mapping
+is reported as incomplete coverage; without a mapping, class IDs are checked for syntax and
+nonnegativity but not against unseen classes. Label extensions are case-insensitive, while
+relative stems are case-sensitive.
+
+### COCO
+
+Select your dataset-relative JSON manifest via `--annotation-file annotations.json`;
+`--image-dir images` is the default for resolving each declared `file_name`. Use
+`--image-dir .` when the manifest references images relative to the dataset root.
+The manifest must contain `images`, `annotations` and `categories` arrays. Image IDs,
+annotation IDs and category IDs must be nonnegative integers and unique in each namespace;
+category IDs need not be contiguous. Image references must be unique, safe relative paths,
+with positive integer dimensions matching the selected decoded canvas. Category names
+must be nonblank UTF-8-encodable strings. Missing images,
+duplicate IDs or filenames, malformed fields and invalid references are reported.
+A box must be four finite numeric values in absolute pixels: top-left X, top-left Y, width,
+height. The origin must be nonnegative, dimensions positive, and the box must fit the
+selected image (only a few floating-point ULPs for normalized edge roundoff). Repeated equivalent valid records are
+reported, and neither invalid nor duplicate records inflate valid-object counts.
+A segmentation or pose record without a bbox is unsupported; when a bbox is present,
+only its axis-aligned geometry is inspected.
+
+Images declared unambiguously with no records and matching dimensions are background;
+files absent from the manifest are missing annotations. Records for unavailable or
+dimension-mismatched images are skipped when geometry cannot be checked. Malformed
+records with no resolvable image still appear in the global record/issue counts.
+
+### Canvas conventions and safety
+
+`--annotation-orientation decoded` (default) validates against the actual decoder's
+post-load width/height. `--annotation-orientation display` uses the same remaining EXIF
+axis-swap rule as quality analysis (including already-oriented decoder output). Choose
+the convention used when labels were created. No bounding box coordinates are transformed.
+COCO's declared width/height must match the chosen canvas before box boundaries are used;
+YOLO's normalized bounds do not depend on absolute resolution.
+
+The default annotation file cap is 16 MiB per label, class file or COCO manifest, adjustable
+with `--annotation-max-bytes`. Files are read locally only, with bounded reads, symlink and
+nonregular-file checks, safe dataset-relative paths, and observed file-change detection.
+Absolute/escaping references and symlink targets are rejected. As elsewhere, scan a stable
+directory; these checks are not a sandbox for adversarial concurrent path replacements.
+COCO JSON is parsed as a bounded single manifest; large manifests may still require
+substantial memory. If a file cannot be read, record counts inside that file are unknown,
+not fabricated as zero. Skipped records with known indices are counted separately from
+invalid records. Geometric validity **does not** prove that a box accurately describes
+the object or class depicted.
+
+## Optional dataset statistics
+
+```bash
+visionaudit scan ./dataset --statistics --json
+visionaudit scan ./dataset --annotations yolo --statistics --class-file classes.txt \
+  --min-class-objects 10 --min-class-proportion 0.01 --json
+visionaudit scan ./dataset --annotations coco --annotation-file annotations.json \
+  --statistics --train-prefix images/train --validation-prefix images/val \
+  --test-prefix images/test --no-auto-splits --json
+```
+
+Without annotations, statistics contain only discovered image candidate/readable counts,
+readable resolution histogram and per-split image counts. The default statistics image
+scope is the dataset root (override `--image-dir`); with annotations, its configured
+image directory is used. A nonexistent, inaccessible or unsafe configured scope is
+reported as incomplete via `scope_issue`, not mistaken for an empty inspected directory. Statistics and duplicate/leakage modes reuse the same explicit
+or automatic split mapping. Unknown or ambiguous split assignments contribute to the
+unknown bucket and never imply cross-split leakage.
+
+With annotation validation, an annotated image has at least one valid object; an inspected
+empty image is background. Missing and uninspected images have null per-image object
+counts, not zero. An image may have both valid and invalid records; valid-object counts
+include only independently accepted first occurrences. Partial images have unsupported
+or skipped records. A global issue may not have a resolvable image. Coverage flags must
+be considered before interpreting counts.
+
+- **Class frequencies:** valid object counts, distinct images containing each class, and
+  proportion of all valid objects. Known zero-count classes are included only if a valid
+  mapping is available; otherwise only observed valid classes are assumed to exist.
+- **Imbalance:** minority/majority valid-object counts and majority/minority ratio. The ratio
+  is undefined (null) when the minority count is zero or no classes are known. A class is
+  flagged when its valid-object count is below `--min-class-objects` (default 10) or its
+  overall object proportion is below `--min-class-proportion` (default 0.01). Equal values
+  are not warnings. Proportions are null when the denominator is zero.
+- **Bounding box sizes:** fraction of canvas area, with small <0.01, medium 0.01–<0.10 and
+  large ≥0.10 (a few ULPs of rounding at a boundary are treated as equality). These are
+descriptive bins, not universal quality categories.
+- **Per split:** image/readable counts, valid object counts, distinct image/object counts
+  by class, class proportions and differences from overall valid-object proportions.
+  Missing known classes are reported only for known splits with
+  complete, valid class evidence; `class_coverage_complete` identifies that condition.
+  Missing, invalid, unsupported or uninspected annotations in a split make its missing-class
+  list null rather than assuming absent objects. Unassigned global issues and discovery
+  issues conservatively prevent confirmed missing-class results. Unknown mapping/split
+  also produces null missing-class information. Empty splits have null proportions.
+
+The imbalance indicators are informational heuristics, not requests to rebalance or augment
+data. Counts reflect the inspected valid subset and may be incomplete. Optional JSON fields
+are `annotations` and `statistics`; previous modes retain their existing schema and behavior.
+
 ## Python API
 
 ```python
-from visionaudit import DuplicateConfig, QualityConfig, SplitConfig, scan_dataset
+from visionaudit import (
+    AnnotationConfig,
+    DuplicateConfig,
+    QualityConfig,
+    SplitConfig,
+    StatisticsConfig,
+    scan_dataset,
+)
 
 result = scan_dataset("path/to/dataset")
 print(result.summary)
@@ -263,6 +410,11 @@ duplicates = scan_dataset(
     duplicates=DuplicateConfig(hamming_threshold=6, splits=SplitConfig(), leakage=True),
 )
 print(duplicates.model_dump_json(indent=2))
+
+annotations = scan_dataset(
+    "path/to/dataset", annotations=AnnotationConfig(format="yolo"), statistics=StatisticsConfig()
+)
+print(annotations.model_dump_json(indent=2))
 ```
 
 ## Architecture
@@ -273,20 +425,27 @@ VisionAudit/
 ├── src/visionaudit/
 │   ├── __init__.py
 │   ├── __main__.py
+│   ├── annotation_models.py
+│   ├── annotations.py
 │   ├── cli.py
 │   ├── discovery.py
 │   ├── duplicate_models.py
 │   ├── duplicates.py
+│   ├── extended_models.py
+│   ├── image_geometry.py
 │   ├── models.py
 │   ├── quality.py
 │   ├── quality_models.py
-│   └── scanner.py
+│   ├── scanner.py
+│   └── statistics.py
 ├── tests/
+│   ├── test_annotations.py
 │   ├── test_cli.py
 │   ├── test_duplicates.py
 │   ├── test_models.py
 │   ├── test_quality.py
-│   └── test_scanner.py
+│   ├── test_scanner.py
+│   └── test_statistics.py
 ├── pyproject.toml
 ├── LICENSE
 └── README.md
@@ -313,8 +472,8 @@ smoke checks and packaging on supported Python versions.
 ## Roadmap (planned, not implemented)
 
 - Expanded dataset statistics and quality reporting.
-- Class imbalance checks and expanded leakage analysis.
-- Annotation validation and dataset integrity checks.
+- Expanded annotation formats and descriptive statistics.
+- Expanded dataset integrity checks.
 - Dataset-level audit reports, followed by a possible dashboard/API.
 
 ## Contributing
