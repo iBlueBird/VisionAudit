@@ -3,6 +3,7 @@
 import json
 from importlib.metadata import version
 
+import pytest
 from PIL import Image
 from typer.testing import CliRunner
 
@@ -73,3 +74,49 @@ def test_max_file_bytes_option(tmp_path):
     assert report["summary"]["skipped"] == 1
     invalid = runner.invoke(app, ["scan", str(tmp_path), "--max-file-bytes", "0"])
     assert invalid.exit_code == 2
+
+
+def test_quality_cli_json_and_overrides(tmp_path):
+    with Image.new("L", (80, 80), 10) as image:
+        image.save(tmp_path / "dark.png")
+    output = runner.invoke(app, ["scan", str(tmp_path), "--quality", "--json"])
+    assert output.exit_code == 0, output.output
+    report = json.loads(output.stdout)
+    assert report["quality_summary"]["analyzed"] == 1
+    assert report["quality_summary"]["issue_counts"]["dark_image"] == 1
+    assert report["quality_records"][0]["measurements"]["brightness_mean"] == 10
+    custom = runner.invoke(
+        app, ["scan", str(tmp_path), "--quality", "--dark-threshold", "5", "--json"]
+    )
+    assert custom.exit_code == 0, custom.output
+    assert "dark_image" not in json.loads(custom.stdout)["quality_summary"]["issue_counts"]
+
+
+def test_quality_cli_summary_and_configuration_errors(tmp_path):
+    with Image.new("L", (80, 80), 10) as image:
+        image.save(tmp_path / "dark.png")
+    result = runner.invoke(app, ["scan", str(tmp_path), "--quality"])
+    assert result.exit_code == 0
+    assert "Quality analyzed: 1" in result.output
+    assert "dark_image: 1" in result.output
+    missing = runner.invoke(app, ["scan", str(tmp_path), "--dark-threshold", "5"])
+    assert missing.exit_code == 2
+    assert "require --quality" in missing.output
+    invalid = runner.invoke(app, ["scan", str(tmp_path), "--quality", "--dark-threshold", "220"])
+    assert invalid.exit_code == 2
+    assert "invalid quality thresholds" in invalid.output
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("--blur-threshold", "nan"),
+        ("--dark-threshold", "inf"),
+        ("--contrast-threshold", "-inf"),
+        ("--min-aspect-ratio", "nan"),
+    ],
+)
+def test_cli_rejects_nonfinite_quality_thresholds(tmp_path, flag, value):
+    output = runner.invoke(app, ["scan", str(tmp_path), "--quality", f"{flag}={value}"])
+    assert output.exit_code == 2
+    assert "invalid quality thresholds" in output.output

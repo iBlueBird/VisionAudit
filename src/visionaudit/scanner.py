@@ -11,6 +11,7 @@ from PIL import Image
 
 from visionaudit.discovery import discover_files
 from visionaudit.models import DiscoveryIssue, FileStatus, ImageRecord, RecordReason, ScanResult
+from visionaudit.quality_models import QualityConfig, QualityImageResult, QualityScanResult
 
 SUPPORTED_EXTENSIONS = frozenset(
     {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp", ".gif"}
@@ -40,15 +41,29 @@ def _signature(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
 def inspect_file(
     path: Path, root: Path, max_pixels: int, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES
 ) -> ImageRecord:
+    """Inspect a single file without quality analysis (Step 1 compatibility)."""
+    return _inspect_file(path, root, max_pixels, max_file_bytes)[0]
+
+
+def _inspect_file(
+    path: Path,
+    root: Path,
+    max_pixels: int,
+    max_file_bytes: int,
+    quality: QualityConfig | None = None,
+) -> tuple[ImageRecord, QualityImageResult | None]:
     relative_path = path.relative_to(root).as_posix()
     extension = path.suffix.lower()
     size_bytes: int | None = None
     image_format: str | None = None
     width: int | None = None
     height: int | None = None
+    quality_result: QualityImageResult | None = None
 
-    def record(status: FileStatus, reason: RecordReason | None = None) -> ImageRecord:
-        return ImageRecord(
+    def record(
+        status: FileStatus, reason: RecordReason | None = None
+    ) -> tuple[ImageRecord, QualityImageResult | None]:
+        observation = ImageRecord(
             relative_path=relative_path,
             extension=extension,
             size_bytes=size_bytes,
@@ -58,6 +73,7 @@ def inspect_file(
             status=status,
             reason=reason,
         )
+        return observation, quality_result if status == FileStatus.READABLE else None
 
     # Stat without following links; never open unsupported extensions.
     try:
@@ -113,6 +129,11 @@ def inspect_file(
                 if image.format != image_format or image.size != (width, height):
                     return record(FileStatus.SKIPPED, RecordReason.FILE_CHANGED)
                 image.load()
+                if quality is not None:
+                    # Do not import the quality module in metadata-only mode.
+                    from visionaudit.quality import analyze_quality
+
+                    quality_result = analyze_quality(image, relative_path, quality)
 
             try:
                 latest = path.lstat()
@@ -135,6 +156,7 @@ def inspect_file(
         EOFError,
         OverflowError,
         IndexError,  # Malformed PNGs can lack the expected IDAT tile.
+        TypeError,  # Older Pillow represents that missing tile as None.
         struct.error,
         zlib.error,
     ):
@@ -152,10 +174,13 @@ def scan_dataset(
     *,
     max_pixels: int = DEFAULT_MAX_PIXELS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    quality: QualityConfig | None = None,
 ) -> ScanResult:
     """Recursively scan a local directory; never mutate or upload its files."""
     _positive_limit("max_pixels", max_pixels)
     _positive_limit("max_file_bytes", max_file_bytes)
+    if quality is not None and not isinstance(quality, QualityConfig):
+        raise TypeError("quality must be a QualityConfig or None")
     try:
         dataset = Path(root).expanduser().resolve(strict=True)
     except (RuntimeError, ValueError) as exc:
@@ -164,8 +189,18 @@ def scan_dataset(
     if not dataset.is_dir():
         raise NotADirectoryError("Dataset root must be a directory")
     issues: list[DiscoveryIssue] = []
-    records = tuple(
-        inspect_file(path, dataset, max_pixels, max_file_bytes)
-        for path in discover_files(dataset, issues)
-    )
-    return ScanResult(records=records, discovery_issues=tuple(issues))
+    records: list[ImageRecord] = []
+    quality_records: list[QualityImageResult] = []
+    for path in discover_files(dataset, issues):
+        observation, measurement = _inspect_file(path, dataset, max_pixels, max_file_bytes, quality)
+        records.append(observation)
+        if measurement is not None:
+            quality_records.append(measurement)
+    if quality is not None:
+        return QualityScanResult(
+            records=tuple(records),
+            discovery_issues=tuple(issues),
+            quality_config=quality,
+            quality_records=tuple(quality_records),
+        )
+    return ScanResult(records=tuple(records), discovery_issues=tuple(issues))

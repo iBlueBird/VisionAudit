@@ -3,8 +3,8 @@
 **Inspect computer vision datasets before training.**
 
 VisionAudit is an independent open-source toolkit by [BlueBird](https://github.com/iBlueBird).
-Its initial foundation scans local image dataset directories and reports basic metadata, file
-readability and skipped paths. It does not yet implement advanced quality audits.
+VisionAudit scans local image dataset directories and reports basic metadata, file readability,
+skipped paths, and optional first-frame image quality measurements. Advanced audits are planned.
 
 For AI engineers, researchers and developers, checking files before training helps catch
 corrupt inputs and avoid wasting compute on unreadable images.
@@ -30,6 +30,8 @@ visionaudit --help
 visionaudit --version
 visionaudit scan path/to/dataset
 visionaudit scan path/to/dataset --json > scan-report.json
+visionaudit scan path/to/dataset --quality
+visionaudit scan path/to/dataset --quality --json > quality-report.json
 python -m visionaudit scan path/to/dataset --max-pixels 10000000
 visionaudit scan path/to/dataset --max-file-bytes 33554432
 ```
@@ -71,14 +73,86 @@ reported as skipped. Scan a stable local directory: this is not a snapshot or sa
 hostile or concurrently modified directory trees. The in-memory report grows with the number
 of files, not the sum of decoded image sizes.
 
+## Optional image quality analysis
+
+Metadata-only scanning remains the default; VisionAudit imports its OpenCV/NumPy quality
+module only when readable images are actually analyzed with `--quality`. Some Pillow versions
+import NumPy internally even in metadata-only mode. Quality inspection reuses the already decoded first
+frame (no additional file opens). The original image is not modified. Each measurement is
+reported separately; VisionAudit does not calculate an overall quality score.
+
+Measurements are derived from an 8-bit grayscale representation (Pillow luminance conversion).
+For transparency, including palette transparency and premultiplied alpha, the image is
+composited over neutral gray (intensity 128) before measurement. Fully transparent pixels
+therefore do not depend on hidden RGB values. This compositing policy is an analysis convention, not an estimate of the original
+scene. Higher-bit-depth imagery is converted to 8-bit without intensity-range normalization;
+values outside the 8-bit range may clip, so defaults may be unsuitable for scientific or
+medical images. Floating-point images containing NaN or infinity are marked as quality
+analysis failures (`nonfinite_pixels`), without changing their independent readability status.
+
+Quality resolution and aspect ratio use display-oriented dimensions. A valid remaining EXIF
+orientation tag is read after decoding; tags 5–8 swap width and height without rotating or
+copying the pixels. The symmetric Laplacian and global intensity statistics are invariant to
+these right-angle rotations/reflections. If the decoder already applied orientation, those
+dimensions are used as-is. The quality record exposes the remaining valid tag as
+`exif_orientation` (null for absent/invalid/decoder-cleared tags). Original scanner metadata
+is unchanged; absent or unrecognized orientation falls back to decoder dimensions.
+
+| Metric | Measurement | Default warning policy | CLI option |
+| --- | --- | --- | --- |
+| Blur | Population variance of the OpenCV 3×3 Laplacian (`ksize=1`, default border) | Below 100 | `--blur-threshold` |
+| Brightness | Mean grayscale intensity, 0–255 | Below 40 or above 215 | `--dark-threshold`, `--bright-threshold` |
+| Contrast | Population standard deviation of grayscale intensity | Below 20 | `--contrast-threshold` |
+| Resolution | Width, height and total pixels (width × height) | Width or height below 64 pixels | `--min-width`, `--min-height` |
+| Aspect ratio | Width / height | Disabled by default | `--min-aspect-ratio`, `--max-aspect-ratio` |
+
+Threshold equality does not trigger a warning. A blur variance depends on image resolution,
+resampling, noise and content; an intentionally smooth or low-texture image can have low
+variance without being out of focus. Likewise, dark, bright or unusual-aspect images may be
+valid for the intended task. The defaults are starting heuristics, not validated universal
+cutoffs. **Quality warnings mean potential problems to review, not instructions to delete.**
+
+Example of a configurable policy:
+
+```bash
+visionaudit scan ./dataset --quality --json \
+  --blur-threshold 80 --dark-threshold 30 --bright-threshold 230 \
+  --contrast-threshold 15 --min-width 128 --min-height 128 \
+  --min-aspect-ratio 0.25 --max-aspect-ratio 4
+```
+
+Threshold options require `--quality`. The brightness bounds must be ordered; all limits must
+be finite and within their valid ranges. Portrait and landscape images are treated independently
+by their width and height, without a default aspect-ratio restriction.
+
+The normal JSON report remains unchanged when quality is disabled. With quality enabled, it
+adds `quality_config` (effective thresholds), `quality_records` (measured values, heuristic
+warning codes and thresholds, or analysis failure) and `quality_summary` (analyzed, failed,
+image candidates not attempted, images with warnings, warning count and per-code counts).
+Corrupted, unsupported and resource-limited candidates remain in the base integrity report
+without quality measurements; ordinary non-image sidecars are not counted as image candidates.
+A failed quality measurement is separate from image readability. Numerical non-finite backend
+results are failures; the scanner continues inspecting subsequent files instead of reporting
+invalid values or reclassifying the source as unreadable. The quality summary's
+`not_analyzed` counts unattempted image candidates, not failed analyses or sidecars.
+
+The default 64 MiB/25 MP resource protections remain in effect. Quality mode borrows an
+existing 8-bit grayscale plane when possible and otherwise converts a single image; temporary
+alpha conversion buffers are released before allocating the 32-bit Laplacian. Float-mode pixel
+validation also uses temporary array memory. Quality mode is more memory- and CPU-intensive
+than metadata-only mode; lower the pixel limit on constrained machines if necessary.
+Only measurements, warnings and metadata are retained, not decoded pixels.
+
 ## Python API
 
 ```python
-from visionaudit import scan_dataset
+from visionaudit import QualityConfig, scan_dataset
 
 result = scan_dataset("path/to/dataset")
 print(result.summary)
-print(result.model_dump_json(indent=2))
+
+quality_result = scan_dataset("path/to/dataset", quality=QualityConfig(blur_threshold=80))
+print(quality_result.model_dump_json(indent=2))
 ```
 
 ## Architecture
@@ -92,20 +166,23 @@ VisionAudit/
 │   ├── cli.py
 │   ├── discovery.py
 │   ├── models.py
+│   ├── quality.py
+│   ├── quality_models.py
 │   └── scanner.py
 ├── tests/
 │   ├── test_cli.py
 │   ├── test_models.py
+│   ├── test_quality.py
 │   └── test_scanner.py
 ├── pyproject.toml
 ├── LICENSE
 └── README.md
 ```
 
-Discovery enumerates regular files; the scanner uses Pillow for actual metadata, verification
-and decoding; Pydantic defines result records and derived counts, and Typer exposes the CLI.
-OpenCV and NumPy are foundation dependencies for planned pixel-level audits, not additional
-decoders in Step 1. No dataset pixels are retained in result models.
+Discovery enumerates regular files; the scanner uses Pillow for metadata, verification and
+decoding. The optional quality module analyzes already decoded images using OpenCV and NumPy;
+Pydantic defines both scanner and quality result models, and Typer exposes the CLI. No dataset
+pixels are retained in result models.
 
 ## Development
 
@@ -121,7 +198,7 @@ smoke checks and packaging on supported Python versions.
 
 ## Roadmap (planned, not implemented)
 
-- Image quality checks and dataset statistics.
+- Expanded dataset statistics and quality reporting.
 - Duplicate and near-duplicate detection.
 - Train-test leakage and class imbalance checks.
 - Annotation validation and dataset integrity checks.
