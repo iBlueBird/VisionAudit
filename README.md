@@ -4,7 +4,8 @@
 
 VisionAudit is an independent open-source toolkit by [BlueBird](https://github.com/iBlueBird).
 VisionAudit scans local image dataset directories and reports basic metadata, file readability,
-skipped paths, and optional first-frame image quality measurements. Advanced audits are planned.
+skipped paths, optional first-frame image quality measurements, and opt-in exact/heuristic
+duplicate and cross-split leakage evidence. More advanced audits are planned.
 
 For AI engineers, researchers and developers, checking files before training helps catch
 corrupt inputs and avoid wasting compute on unreadable images.
@@ -75,10 +76,10 @@ of files, not the sum of decoded image sizes.
 
 ## Optional image quality analysis
 
-Metadata-only scanning remains the default; VisionAudit imports its OpenCV/NumPy quality
-module only when readable images are actually analyzed with `--quality`. Some Pillow versions
-import NumPy internally even in metadata-only mode. Quality inspection reuses the already decoded first
-frame (no additional file opens). The original image is not modified. Each measurement is
+Metadata-only scanning remains the default; VisionAudit imports its OpenCV/NumPy analysis
+modules only when either optional image analysis is requested. Some Pillow versions import
+NumPy internally even in metadata-only mode. Quality inspection reuses the already decoded
+first frame (no additional file opens). The original image is not modified. Each measurement is
 reported separately; VisionAudit does not calculate an overall quality score.
 
 Measurements are derived from an 8-bit grayscale representation (Pillow luminance conversion).
@@ -125,7 +126,7 @@ Threshold options require `--quality`. The brightness bounds must be ordered; al
 be finite and within their valid ranges. Portrait and landscape images are treated independently
 by their width and height, without a default aspect-ratio restriction.
 
-The normal JSON report remains unchanged when quality is disabled. With quality enabled, it
+The quality fields are absent unless quality analysis is enabled; the base JSON fields remain unchanged. With quality enabled, it
 adds `quality_config` (effective thresholds), `quality_records` (measured values, heuristic
 warning codes and thresholds, or analysis failure) and `quality_summary` (analyzed, failed,
 image candidates not attempted, images with warnings, warning count and per-code counts).
@@ -143,16 +144,125 @@ validation also uses temporary array memory. Quality mode is more memory- and CP
 than metadata-only mode; lower the pixel limit on constrained machines if necessary.
 Only measurements, warnings and metadata are retained, not decoded pixels.
 
+## Optional duplicate detection and split leakage
+
+```bash
+visionaudit scan ./dataset --duplicates
+visionaudit scan ./dataset --duplicates --json
+visionaudit scan ./dataset --duplicates --quality
+visionaudit scan ./dataset --duplicates --leakage --json
+```
+
+Duplicate analysis is opt-in and can run with or without quality analysis. It hashes only
+successfully decoded, readable image candidates, while unsupported files, corrupt images and
+resource-limited candidates remain in the integrity report and are explicitly counted as
+excluded candidates. The SHA-256 hash reads the original bytes in at most 1 MiB chunks from
+the same open file used for verification/decoding. It rechecks the file-size limit while
+reading. Byte-identical images are grouped by their SHA-256 digest, regardless of directory
+or filename; `duplicate_count` means redundant members beyond the first. Groups include all
+member paths, split assignments, per-split counts and whether they cross known splits.
+An exact digest match is evidence of identical bytes, not necessarily an error in dataset design.
+
+**Perceptual hash (pHash):** reuse the same loaded image and the Step 2 grayscale, orientation,
+and neutral-gray transparency policy. Apply any remaining EXIF rotation/reflection to the
+grayscale plane, then resize to a 32×32 luminance thumbnail with LANCZOS. Orienting before
+resampling prevents rounding differences between an EXIF-oriented image and an equivalent
+physically oriented image. Images requiring an orientation transform use one extra grayscale
+buffer, released after thumbnail creation.
+OpenCV computes its 2-D DCT.
+Take the low-frequency 8×8 block excluding the DC coefficient; round the 63 AC coefficients to
+four decimal places to stabilize tiny floating-point residues, and set one bit per coefficient
+strictly greater than the median. Store the resulting 63-bit value as 16 lowercase hex digits
+with a zero leading high bit. Hamming distance is the number of bits that differ (XOR bit count).
+The default near-match threshold is 8 (inclusive, configurable 0–63).
+
+pHash records direct **heuristic** pairs with both hashes and actual Hamming distance; identical
+SHA-256 pairs are excluded from near results because they already appear in exact groups.
+A distance of zero does not prove pixel equality. No transitive near-duplicate groups are
+inferred: if A matches B and B matches C, A–C is reported only when its own distance meets the
+threshold. Low-texture, similar-composition and flat images may collide. Cropping, viewpoint
+changes, rotations without orientation tags, or content changes may cause missed matches.
+For example, entirely black and entirely white images can have the same DC-free pHash despite
+being visually different; their distinct SHA-256 hashes are not an exact duplicate group.
+These warnings require human review; they are not semantic similarity or deletion decisions.
+
+### Split configuration and leakage
+
+```bash
+visionaudit scan ./dataset --duplicates --leakage --json \
+  --train-prefix data/training --train-prefix archive/train \
+  --validation-prefix data/validation --test-prefix holdout --no-auto-splits
+```
+
+Prefixes identify relative directories, not filename substrings. They are repeatable. Different
+splits cannot have equal or overlapping prefixes (ancestor/descendant); absolute paths and
+parent traversal are rejected. Explicit prefixes are case-sensitive and match whole directory
+components; they take priority. By default, unassigned paths
+are checked for directory components named train/training, val/valid/validation or test/testing
+(case-insensitive). Distinct conflicting split names in the directory path are marked ambiguous
+and remain unknown. Use `--no-auto-splits` for explicit assignments only. No filenames are
+used for split inference.
+
+`--leakage` requires `--duplicates`. It reports train–validation, train–test and validation–test
+evidence separately. Exact leakage findings group the affected members of a shared SHA-256
+digest by each pair of known splits; one grouped finding represents all byte-identical cross
+pairs without expanding their Cartesian product. Near leakage findings contain a single direct
+pair with both pHashes and Hamming distance. Within-split duplicates and unknown/ambiguous
+assignments are not cross-split leakage findings. A finding identifies potential overlap, not
+proof that a model was trained or evaluated on those files. Overlap involving unassigned data,
+semantic equivalents and unrelated leakage mechanisms may be missed.
+
+### Search limits and coverage
+
+```bash
+visionaudit scan ./dataset --duplicates --hamming-threshold 6 \
+  --max-comparisons 2000000 --max-matches 100000 --json
+```
+
+Near search indexes distinct pHashes in a BK-tree (Hamming metric). Triangle inequality prunes
+child branches outside the query radius. Equal pHashes share a bucket, with SHA-256 digest
+subgroups so identical-byte groups do not generate quadratic exact pairs. The search is
+deterministic and returns every direct match within the configured threshold unless a limit
+is reached.
+
+Default limits are 2,000,000 distance comparisons (including BK-tree insertion) and 100,000
+near-match records. If either limit is exhausted before the work finishes, the report includes
+the partial evidence, an explicit `search.complete=false` and the relevant `limit_reason`.
+Exact groups are still generated independently. No result is silently truncated. For N readable
+images, U distinct pHashes and M emitted pairs, index and hash storage is O(N+U), output storage
+O(M), and worst-case Hamming index work is O(U²); dense pair expansion can also be O(N²).
+The explicit budgets bound index distance comparisons and emitted near pairs, not a guarantee
+of overall runtime on every dataset (discovery, hashing, validation and output also cost time).
+Creating pHashes requires image decode/thumbnail work per image. No decoded images are retained
+across files, and hashing never uploads data or hashes.
+
+When enabled, JSON adds a `duplicates` object with configuration, per-image hashes and
+independent hash errors, exact groups, direct near matches, split leakage findings, search
+status and summary. Metadata-only and quality-only JSON keep their prior fields. `analysis_complete`
+is false if any candidate is excluded, a hash fails, near search is limited, or discovery records
+any skipped/uninspected path (including intentionally skipped links). `leakage_complete` additionally
+requires known split assignments when leakage is requested, and is null otherwise.
+`search.complete` separately describes whether the near-hash search finished within the limits,
+not whether all filesystem paths were inspected. Unknown assignments and skipped paths are
+never evidence of no leakage. The summary includes the discovery issue count. Non-finite float
+image data may fail pHash while still permitting exact SHA-256 evidence.
+
 ## Python API
 
 ```python
-from visionaudit import QualityConfig, scan_dataset
+from visionaudit import DuplicateConfig, QualityConfig, SplitConfig, scan_dataset
 
 result = scan_dataset("path/to/dataset")
 print(result.summary)
 
 quality_result = scan_dataset("path/to/dataset", quality=QualityConfig(blur_threshold=80))
 print(quality_result.model_dump_json(indent=2))
+
+duplicates = scan_dataset(
+    "path/to/dataset",
+    duplicates=DuplicateConfig(hamming_threshold=6, splits=SplitConfig(), leakage=True),
+)
+print(duplicates.model_dump_json(indent=2))
 ```
 
 ## Architecture
@@ -165,12 +275,15 @@ VisionAudit/
 │   ├── __main__.py
 │   ├── cli.py
 │   ├── discovery.py
+│   ├── duplicate_models.py
+│   ├── duplicates.py
 │   ├── models.py
 │   ├── quality.py
 │   ├── quality_models.py
 │   └── scanner.py
 ├── tests/
 │   ├── test_cli.py
+│   ├── test_duplicates.py
 │   ├── test_models.py
 │   ├── test_quality.py
 │   └── test_scanner.py
@@ -181,8 +294,9 @@ VisionAudit/
 
 Discovery enumerates regular files; the scanner uses Pillow for metadata, verification and
 decoding. The optional quality module analyzes already decoded images using OpenCV and NumPy;
-Pydantic defines both scanner and quality result models, and Typer exposes the CLI. No dataset
-pixels are retained in result models.
+Pydantic defines scanner, quality and duplicate result models; the duplicate module hashes the
+same loaded images and builds deterministic exact groups and a Hamming index. Typer exposes the
+CLI. No dataset pixels are retained in result models.
 
 ## Development
 
@@ -199,8 +313,7 @@ smoke checks and packaging on supported Python versions.
 ## Roadmap (planned, not implemented)
 
 - Expanded dataset statistics and quality reporting.
-- Duplicate and near-duplicate detection.
-- Train-test leakage and class imbalance checks.
+- Class imbalance checks and expanded leakage analysis.
 - Annotation validation and dataset integrity checks.
 - Dataset-level audit reports, followed by a possible dashboard/API.
 

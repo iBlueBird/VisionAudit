@@ -1,5 +1,6 @@
 """Typer entry point."""
 
+from collections import Counter
 from importlib.metadata import version
 from itertools import islice
 from pathlib import Path
@@ -8,6 +9,7 @@ from typing import Annotated
 import typer
 from pydantic import ValidationError
 
+from visionaudit.duplicate_models import DuplicateConfig, DuplicateScanResult, SplitConfig
 from visionaudit.quality_models import QualityConfig, QualityScanResult
 from visionaudit.scanner import DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PIXELS, scan_dataset
 
@@ -65,6 +67,36 @@ def scan(
     max_aspect_ratio: Annotated[
         float | None, typer.Option(help="Optional maximum width/height ratio")
     ] = None,
+    duplicates: Annotated[
+        bool, typer.Option("--duplicates", help="Find duplicate candidates")
+    ] = False,
+    leakage: Annotated[
+        bool, typer.Option("--leakage", help="Report cross-split duplicate evidence")
+    ] = False,
+    hamming_threshold: Annotated[
+        int | None, typer.Option(help="pHash distance threshold (default: 8)")
+    ] = None,
+    max_comparisons: Annotated[
+        int | None, typer.Option(help="Maximum index distance comparisons")
+    ] = None,
+    max_matches: Annotated[
+        int | None, typer.Option(help="Maximum near-match output records")
+    ] = None,
+    train_prefix: Annotated[
+        list[str] | None,
+        typer.Option("--train-prefix", help="Training directory prefix; repeatable"),
+    ] = None,
+    validation_prefix: Annotated[
+        list[str] | None,
+        typer.Option("--validation-prefix", help="Validation directory prefix; repeatable"),
+    ] = None,
+    test_prefix: Annotated[
+        list[str] | None, typer.Option("--test-prefix", help="Testing directory prefix; repeatable")
+    ] = None,
+    auto_splits: Annotated[
+        bool,
+        typer.Option("--auto-splits/--no-auto-splits", help="Infer common split directory names"),
+    ] = True,
 ) -> None:
     """Discover and inspect common image formats recursively."""
     overrides = {
@@ -87,9 +119,52 @@ def scan(
         messages = "; ".join(error["msg"] for error in exc.errors())
         typer.echo(f"Error: invalid quality thresholds: {messages}", err=True)
         raise typer.Exit(2) from None
+    duplicate_values = {
+        name: value
+        for name, value in {
+            "hamming_threshold": hamming_threshold,
+            "max_comparisons": max_comparisons,
+            "max_matches": max_matches,
+        }.items()
+        if value is not None
+    }
+    if not duplicates and (
+        leakage
+        or duplicate_values
+        or train_prefix
+        or validation_prefix
+        or test_prefix
+        or not auto_splits
+    ):
+        typer.echo("Error: leakage and duplicate configuration require --duplicates.", err=True)
+        raise typer.Exit(2)
+    duplicate_config = None
+    if duplicates:
+        try:
+            splits = SplitConfig(
+                train=tuple(train_prefix or ()),
+                validation=tuple(validation_prefix or ()),
+                test=tuple(test_prefix or ()),
+                auto_detect=auto_splits,
+            )
+            duplicate_config = DuplicateConfig.model_validate(
+                {
+                    **duplicate_values,
+                    "splits": splits,
+                    "leakage": leakage,
+                }
+            )
+        except ValidationError as exc:
+            messages = "; ".join(error["msg"] for error in exc.errors())
+            typer.echo(f"Error: invalid duplicate/split configuration: {messages}", err=True)
+            raise typer.Exit(2) from None
     try:
         result = scan_dataset(
-            dataset, max_pixels=max_pixels, max_file_bytes=max_file_bytes, quality=config
+            dataset,
+            max_pixels=max_pixels,
+            max_file_bytes=max_file_bytes,
+            quality=config,
+            duplicates=duplicate_config,
         )
     except OSError:
         typer.echo("Error: dataset root must be an accessible directory.", err=True)
@@ -121,5 +196,38 @@ def scan(
             typer.echo(f"  {code}: {count}")
         typer.echo("Quality warnings are not automatic removal recommendations.")
         typer.echo("Use --json for measurements, thresholds and per-file details.")
-    else:
+    if isinstance(result, DuplicateScanResult):
+        analysis = result.duplicates
+        report = analysis.summary
+        typer.echo(
+            f"Exact duplicate groups: {report.exact_groups} | "
+            f"Redundant files: {report.redundant_files}"
+        )
+        typer.echo(f"Heuristic near-duplicate pairs: {report.near_matches}")
+        typer.echo(f"Hash failures: SHA-256 {report.sha256_failed} | pHash {report.phash_failed}")
+        typer.echo(f"Excluded image candidates: {report.excluded_candidates}")
+        typer.echo(
+            f"Unassigned splits: {report.unassigned_images} "
+            f"(ambiguous: {report.ambiguous_assignments})"
+        )
+        if not report.search_complete:
+            typer.echo(f"Near-duplicate search INCOMPLETE: {analysis.search.limit_reason}")
+        elif not report.analysis_complete:
+            typer.echo(
+                "Duplicate analysis INCOMPLETE: check excluded candidates, "
+                "hash failures or discovery issues."
+            )
+        if analysis.config.leakage:
+            typer.echo(f"Cross-split leakage findings: {report.leakage_findings}")
+            counts = Counter((f.split_pair, f.duplicate_type) for f in analysis.leakage_findings)
+            for (pair, kind), count in sorted(counts.items()):
+                typer.echo(f"  {pair} ({kind}): {count}")
+            if not report.leakage_complete:
+                typer.echo(
+                    "Leakage analysis INCOMPLETE: check coverage, search limits "
+                    "and split assignments."
+                )
+        typer.echo("Near-duplicate matches are heuristic; review before taking action.")
+        typer.echo("Use --json for hashes, group members, distances and split evidence.")
+    elif not isinstance(result, QualityScanResult):
         typer.echo("Use --json to view per-file metadata.")

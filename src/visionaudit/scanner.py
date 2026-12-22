@@ -10,6 +10,12 @@ from pathlib import Path
 from PIL import Image
 
 from visionaudit.discovery import discover_files
+from visionaudit.duplicate_models import (
+    DuplicateConfig,
+    DuplicateScanResult,
+    ImageHash,
+    QualityDuplicateScanResult,
+)
 from visionaudit.models import DiscoveryIssue, FileStatus, ImageRecord, RecordReason, ScanResult
 from visionaudit.quality_models import QualityConfig, QualityImageResult, QualityScanResult
 
@@ -51,7 +57,8 @@ def _inspect_file(
     max_pixels: int,
     max_file_bytes: int,
     quality: QualityConfig | None = None,
-) -> tuple[ImageRecord, QualityImageResult | None]:
+    duplicates: DuplicateConfig | None = None,
+) -> tuple[ImageRecord, QualityImageResult | None, ImageHash | None]:
     relative_path = path.relative_to(root).as_posix()
     extension = path.suffix.lower()
     size_bytes: int | None = None
@@ -59,10 +66,11 @@ def _inspect_file(
     width: int | None = None
     height: int | None = None
     quality_result: QualityImageResult | None = None
+    hash_result: ImageHash | None = None
 
     def record(
         status: FileStatus, reason: RecordReason | None = None
-    ) -> tuple[ImageRecord, QualityImageResult | None]:
+    ) -> tuple[ImageRecord, QualityImageResult | None, ImageHash | None]:
         observation = ImageRecord(
             relative_path=relative_path,
             extension=extension,
@@ -73,7 +81,9 @@ def _inspect_file(
             status=status,
             reason=reason,
         )
-        return observation, quality_result if status == FileStatus.READABLE else None
+        if status == FileStatus.READABLE:
+            return observation, quality_result, hash_result
+        return observation, None, None
 
     # Stat without following links; never open unsupported extensions.
     try:
@@ -134,6 +144,12 @@ def _inspect_file(
                     from visionaudit.quality import analyze_quality
 
                     quality_result = analyze_quality(image, relative_path, quality)
+                if duplicates is not None:
+                    from visionaudit.duplicates import hash_decoded_image
+
+                    hash_result = hash_decoded_image(
+                        image, source, relative_path, duplicates, max_file_bytes
+                    )
 
             try:
                 latest = path.lstat()
@@ -175,12 +191,15 @@ def scan_dataset(
     max_pixels: int = DEFAULT_MAX_PIXELS,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     quality: QualityConfig | None = None,
+    duplicates: DuplicateConfig | None = None,
 ) -> ScanResult:
     """Recursively scan a local directory; never mutate or upload its files."""
     _positive_limit("max_pixels", max_pixels)
     _positive_limit("max_file_bytes", max_file_bytes)
     if quality is not None and not isinstance(quality, QualityConfig):
         raise TypeError("quality must be a QualityConfig or None")
+    if duplicates is not None and not isinstance(duplicates, DuplicateConfig):
+        raise TypeError("duplicates must be a DuplicateConfig or None")
     try:
         dataset = Path(root).expanduser().resolve(strict=True)
     except (RuntimeError, ValueError) as exc:
@@ -191,16 +210,42 @@ def scan_dataset(
     issues: list[DiscoveryIssue] = []
     records: list[ImageRecord] = []
     quality_records: list[QualityImageResult] = []
+    hashes: list[ImageHash] = []
     for path in discover_files(dataset, issues):
-        observation, measurement = _inspect_file(path, dataset, max_pixels, max_file_bytes, quality)
+        observation, measurement, image_hash = _inspect_file(
+            path, dataset, max_pixels, max_file_bytes, quality, duplicates
+        )
         records.append(observation)
         if measurement is not None:
             quality_records.append(measurement)
+        if image_hash is not None:
+            hashes.append(image_hash)
+    base = ScanResult(records=tuple(records), discovery_issues=tuple(issues))
+    if duplicates is not None:
+        from visionaudit.duplicates import analyze_duplicates
+
+        analysis = analyze_duplicates(
+            tuple(hashes),
+            duplicates,
+            excluded_candidates=base.summary.image_candidates - len(hashes),
+            discovery_issue_count=len(base.discovery_issues),
+        )
+        if quality is not None:
+            return QualityDuplicateScanResult(
+                records=base.records,
+                discovery_issues=base.discovery_issues,
+                quality_config=quality,
+                quality_records=tuple(quality_records),
+                duplicates=analysis,
+            )
+        return DuplicateScanResult(
+            records=base.records, discovery_issues=base.discovery_issues, duplicates=analysis
+        )
     if quality is not None:
         return QualityScanResult(
-            records=tuple(records),
-            discovery_issues=tuple(issues),
+            records=base.records,
+            discovery_issues=base.discovery_issues,
             quality_config=quality,
             quality_records=tuple(quality_records),
         )
-    return ScanResult(records=tuple(records), discovery_issues=tuple(issues))
+    return base

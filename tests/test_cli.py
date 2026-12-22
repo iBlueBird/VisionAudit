@@ -120,3 +120,96 @@ def test_cli_rejects_nonfinite_quality_thresholds(tmp_path, flag, value):
     output = runner.invoke(app, ["scan", str(tmp_path), "--quality", f"{flag}={value}"])
     assert output.exit_code == 2
     assert "invalid quality thresholds" in output.output
+
+
+def test_duplicate_cli_explicit_splits_and_modes(tmp_path):
+    import shutil
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    with Image.new("RGB", (80, 80), "red") as image:
+        image.save(tmp_path / "a" / "one.png")
+    shutil.copyfile(tmp_path / "a" / "one.png", tmp_path / "b" / "two.png")
+    result = runner.invoke(
+        app,
+        [
+            "scan",
+            str(tmp_path),
+            "--duplicates",
+            "--leakage",
+            "--quality",
+            "--json",
+            "--no-auto-splits",
+            "--train-prefix",
+            "a",
+            "--validation-prefix",
+            "b",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)
+    assert report["summary"]["readable"] == 2
+    assert report["quality_summary"]["analyzed"] == 2
+    assert report["duplicates"]["summary"]["exact_groups"] == 1
+    assert report["duplicates"]["leakage_findings"][0]["split_pair"] == "train-validation"
+    assert report["duplicates"]["summary"]["leakage_complete"] is True
+
+
+def test_duplicate_cli_validation_and_partial_report(tmp_path):
+    missing = runner.invoke(app, ["scan", str(tmp_path), "--leakage"])
+    assert missing.exit_code == 2
+    assert "require --duplicates" in missing.output
+    conflict = runner.invoke(
+        app,
+        [
+            "scan",
+            str(tmp_path),
+            "--duplicates",
+            "--train-prefix",
+            "a",
+            "--test-prefix",
+            "a/b",
+        ],
+    )
+    assert conflict.exit_code == 2 and "invalid duplicate/split configuration" in conflict.output
+    for i in range(3):
+        with Image.new("L", (80, 80), i * 50) as image:
+            image.save(tmp_path / f"{i}.png")
+    output = runner.invoke(app, ["scan", str(tmp_path), "--duplicates", "--max-matches", "1"])
+    assert output.exit_code == 0, output.output
+    assert "INCOMPLETE: max_matches" in output.output
+
+
+def test_repeatable_explicit_split_prefixes(tmp_path):
+    import shutil
+
+    for directory in ("one/train-data", "two/train-data", "validation-data"):
+        (tmp_path / directory).mkdir(parents=True)
+    original = tmp_path / "one/train-data" / "a.png"
+    with Image.new("L", (80, 80), 128) as im:
+        im.save(original)
+    shutil.copyfile(original, tmp_path / "two/train-data" / "b.png")
+    shutil.copyfile(original, tmp_path / "validation-data" / "c.png")
+    result = runner.invoke(
+        app,
+        [
+            "scan",
+            str(tmp_path),
+            "--duplicates",
+            "--leakage",
+            "--json",
+            "--no-auto-splits",
+            "--train-prefix",
+            "one/train-data",
+            "--train-prefix",
+            "two/train-data",
+            "--validation-prefix",
+            "validation-data",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.stdout)["duplicates"]
+    assert not report["summary"]["unassigned_images"]
+    (finding,) = report["leakage_findings"]
+    assert finding["left_paths"] == ["one/train-data/a.png", "two/train-data/b.png"]
+    assert finding["right_paths"] == ["validation-data/c.png"]
