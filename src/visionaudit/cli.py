@@ -1,5 +1,6 @@
 """Typer entry point."""
 
+import os
 from collections import Counter
 from importlib.metadata import version
 from itertools import islice
@@ -10,10 +11,12 @@ import typer
 from pydantic import ValidationError
 
 from visionaudit.annotation_models import AnnotationConfig
+from visionaudit.audit import AuditConfig, run_audit
 from visionaudit.duplicate_models import DuplicateConfig, DuplicateScanResult, SplitConfig
 from visionaudit.extended_models import ExtendedScanResult
 from visionaudit.quality_models import QualityConfig, QualityScanResult
-from visionaudit.scanner import DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PIXELS, scan_dataset
+from visionaudit.reports import export_reports, safe_output_dir
+from visionaudit.scanner import DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PIXELS
 from visionaudit.statistics import StatisticsConfig
 
 app = typer.Typer(
@@ -124,6 +127,12 @@ def scan(
     ] = False,
     min_class_objects: Annotated[
         int | None, typer.Option(help="Underrepresented class object threshold")
+    ] = None,
+    report_dir: Annotated[
+        Path | None, typer.Option(help="Output directory outside dataset")
+    ] = None,
+    report_format: Annotated[
+        list[str] | None, typer.Option(help="Repeat: json, csv, html (default all)")
     ] = None,
     min_class_proportion: Annotated[
         float | None, typer.Option(help="Underrepresented class proportion threshold")
@@ -249,9 +258,15 @@ def scan(
         messages = "; ".join(error["msg"] for error in exc.errors())
         typer.echo(f"Error: invalid annotation/statistics configuration: {messages}", err=True)
         raise typer.Exit(2) from None
+    if report_format and report_dir is None:
+        typer.echo("Error: --report-format requires --report-dir.", err=True)
+        raise typer.Exit(2)
+    formats = tuple(dict.fromkeys(report_format or ["json", "csv", "html"]))
+    if not set(formats) <= {"json", "csv", "html"}:
+        typer.echo("Error: report formats must be json, csv or html.", err=True)
+        raise typer.Exit(2)
     try:
-        result = scan_dataset(
-            dataset,
+        audit_config = AuditConfig(
             max_pixels=max_pixels,
             max_file_bytes=max_file_bytes,
             quality=config,
@@ -259,9 +274,25 @@ def scan(
             annotations=annotation_config,
             statistics=statistics_config,
         )
+        if report_dir is not None:
+            safe_output_dir(dataset, report_dir)
+        report = run_audit(dataset, audit_config)
+        result = report.result
     except OSError:
         typer.echo("Error: dataset root must be an accessible directory.", err=True)
         raise typer.Exit(2) from None
+    except ValueError:
+        typer.echo("Error: invalid audit configuration or unsafe report directory.", err=True)
+        raise typer.Exit(2) from None
+    if report_dir is not None:
+        try:
+            export_reports(report, dataset, report_dir, formats)
+        except (OSError, ValueError):
+            typer.echo(
+                "Error: report export failed; check location, existing files and permissions.",
+                err=True,
+            )
+            raise typer.Exit(1) from None
 
     if as_json:
         typer.echo(result.model_dump_json(indent=2))
@@ -356,3 +387,35 @@ def scan(
                 ratio = objects.imbalance_ratio
                 typer.echo(f"Imbalance ratio: {ratio if ratio is not None else 'undefined'}")
             typer.echo("Use --json for detailed statistics and class distributions.")
+
+
+@app.command()
+def serve(
+    dataset_root: Annotated[Path, typer.Option(help="Explicit local allowed dataset root")],
+    port: Annotated[int, typer.Option(min=1024, max=65535)] = 8000,
+    workers: Annotated[int, typer.Option(min=1, max=2, help="Concurrent audit jobs")] = 1,
+    capacity: Annotated[int, typer.Option(min=1, max=8, help="Maximum retained jobs")] = 4,
+) -> None:
+    """Serve the authenticated local API on loopback only."""
+    try:
+        import uvicorn
+
+        from visionaudit.api import create_app
+    except ImportError:
+        typer.echo('Error: install VisionAudit with the "[api]" extra.', err=True)
+        raise typer.Exit(2) from None
+    try:
+        application = create_app(
+            dataset_root,
+            os.environ.get("VISIONAUDIT_TOKEN", ""),
+            port=port,
+            workers=workers,
+            capacity=capacity,
+        )
+    except (OSError, ValueError):
+        typer.echo(
+            "Error: configure an accessible non-symlink root, private token and valid job limits.",
+            err=True,
+        )
+        raise typer.Exit(2) from None
+    uvicorn.run(application, host="127.0.0.1", port=port, access_log=False, proxy_headers=False)

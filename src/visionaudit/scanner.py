@@ -3,14 +3,16 @@
 import os
 import stat
 import struct
+import threading
 import warnings
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image
 
 from visionaudit.annotation_models import AnnotationConfig, ImageDimensions
-from visionaudit.discovery import discover_files
+from visionaudit.discovery import discover_files, open_no_follow
 from visionaudit.duplicate_models import (
     DuplicateConfig,
     DuplicateScanResult,
@@ -27,13 +29,13 @@ SUPPORTED_EXTENSIONS = frozenset(
 SUPPORTED_FORMATS = frozenset({"JPEG", "PNG", "BMP", "TIFF", "WEBP", "GIF"})
 DEFAULT_MAX_PIXELS = 25_000_000
 DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024
+# catch_warnings mutates process-wide filters on Python 3.11/3.12.
+# Prevent two VisionAudit worker threads from restoring each other's state.
+_IMAGE_WARNING_LOCK = threading.Lock()
 
 
 def _open_no_follow(path: str, flags: int) -> int:
-    # On platforms that support them, reject a replaced symlink and avoid blocking
-    # on a FIFO substituted between discovery and open.
-    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    return os.open(path, flags)
+    return open_no_follow(path, flags)
 
 
 def _signature(metadata: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -114,7 +116,7 @@ def _inspect_file(
         return record(FileStatus.UNREADABLE, RecordReason.FILESYSTEM_ERROR)
 
     try:
-        with source, warnings.catch_warnings():
+        with source, _IMAGE_WARNING_LOCK, warnings.catch_warnings():
             opened = os.fstat(source.fileno())
             if not stat.S_ISREG(opened.st_mode) or _signature(opened) != _signature(metadata):
                 return record(FileStatus.SKIPPED, RecordReason.FILE_CHANGED)
@@ -205,6 +207,7 @@ def scan_dataset(
     duplicates: DuplicateConfig | None = None,
     annotations: AnnotationConfig | None = None,
     statistics: StatisticsConfig | None = None,
+    progress: Callable[[str, int], None] | None = None,
 ) -> ScanResult:
     """Recursively scan a local directory; never mutate or upload its files."""
     _positive_limit("max_pixels", max_pixels)
@@ -234,6 +237,8 @@ def scan_dataset(
     quality_records: list[QualityImageResult] = []
     hashes: list[ImageHash] = []
     dimensions: dict[str, ImageDimensions] = {}
+    if progress is not None:
+        progress("scanning", 0)
     for path in discover_files(dataset, issues):
         observation, measurement, image_hash, canvas = _inspect_file(
             path, dataset, max_pixels, max_file_bytes, quality, duplicates, annotations
@@ -245,12 +250,16 @@ def scan_dataset(
             hashes.append(image_hash)
         if canvas is not None:
             dimensions[observation.relative_path] = canvas
+        if progress is not None:
+            progress("scanning", len(records))
     base = ScanResult(records=tuple(records), discovery_issues=tuple(issues))
     result: ScanResult = base
     analysis = None
     if duplicates is not None:
         from visionaudit.duplicates import analyze_duplicates
 
+        if progress is not None:
+            progress("duplicates", len(records))
         analysis = analyze_duplicates(
             tuple(hashes),
             duplicates,
@@ -288,9 +297,13 @@ def scan_dataset(
     )
     from visionaudit.statistics import calculate_statistics
 
+    if annotations is not None and progress is not None:
+        progress("annotations", len(records))
     annotation_report = (
         validate_annotations(dataset, base, annotations, dimensions) if annotations else None
     )
+    if statistics is not None and progress is not None:
+        progress("statistics", len(records))
     statistics_report = (
         calculate_statistics(
             base,

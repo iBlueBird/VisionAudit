@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Default local audit output (may contain private dataset-relative filenames).
+reports/
+.visionaudit-*/

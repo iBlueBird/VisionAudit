@@ -20,6 +20,7 @@ from visionaudit.annotation_models import (
     ObjectRecord,
     relative_path,
 )
+from visionaudit.discovery import open_no_follow
 from visionaudit.models import FileStatus, RecordReason, ScanResult
 
 _EPS = 8 * math.ulp(1.0)
@@ -65,8 +66,7 @@ def _read_text(root: Path, relative: str, limit: int) -> str:
             raise _AnnotationReadError("non_regular_path")
         if meta.st_size > limit:
             raise _AnnotationReadError("annotation_size_limit")
-        flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        with open(path, "rb", opener=lambda p, f: os.open(p, f | flags)) as stream:
+        with open(path, "rb", opener=open_no_follow) as stream:
             opened = os.fstat(stream.fileno())
             if not stat.S_ISREG(opened.st_mode) or _signature(opened) != _signature(meta):
                 raise _AnnotationReadError("file_changed")

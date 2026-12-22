@@ -367,3 +367,35 @@ def test_non_utf8_paths_do_not_break_json(tmp_path):
     assert report["summary"]["readable"] == 1
     assert report["summary"]["discovery_issues"] == 2
     assert {i["reason"] for i in report["discovery_issues"]} == {"invalid_filename_encoding"}
+
+
+def test_parent_replaced_after_discovery_not_decoded(tmp_path, monkeypatch):
+    import os
+
+    from visionaudit import scanner
+
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        pytest.skip("requires no-follow directory descriptors")
+    root = tmp_path / "dataset"
+    nested = root / "nested"
+    nested.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    Image.new("RGB", (10, 10), "red").save(nested / "a.png")
+    Image.new("RGB", (10, 10), "blue").save(outside / "a.png")
+    original = scanner.discover_files
+
+    def mutate(root, issues):
+        path = next(original(root, issues))
+        nested.rename(root / "old")
+        nested.symlink_to(outside, target_is_directory=True)
+        yield path
+
+    def no_decode(*args, **kwargs):
+        pytest.fail("external image must not be decoded")
+
+    monkeypatch.setattr(scanner, "discover_files", mutate)
+    monkeypatch.setattr(Image, "open", no_decode)
+    result = scanner.scan_dataset(root)
+    assert result.summary.readable == 0
+    assert result.summary.unreadable == 1

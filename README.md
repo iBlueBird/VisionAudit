@@ -6,7 +6,8 @@ VisionAudit is an independent open-source toolkit by [BlueBird](https://github.c
 VisionAudit scans local image dataset directories and reports basic metadata, file readability,
 skipped paths, optional first-frame image quality measurements, and opt-in exact/heuristic
 duplicate and cross-split leakage evidence, plus optional object detection annotation
-validation and descriptive dataset statistics. More advanced audits are planned.
+validation and descriptive dataset statistics. It exports versioned JSON, CSV and offline
+HTML reports and optionally runs an authenticated local REST API.
 
 For AI engineers, researchers and developers, checking files before training helps catch
 corrupt inputs and avoid wasting compute on unreadable images.
@@ -22,7 +23,7 @@ From a local checkout:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
+python -m pip install -e .
 ```
 
 ## Scan a dataset
@@ -417,6 +418,54 @@ annotations = scan_dataset(
 print(annotations.model_dump_json(indent=2))
 ```
 
+## Audit reports (Step 5)
+
+The existing terminal and `--json` scan modes are unchanged. Use `--report-dir` to
+write a versioned report alongside the existing output, keeping the report directory
+**outside** the input dataset. By default this writes all three formats; repeat
+`--report-format` to select specific formats:
+
+```bash
+visionaudit scan ./dataset --quality --duplicates --leakage --statistics --report-dir ./reports
+visionaudit scan ./dataset --annotations yolo --statistics --report-dir ./labels-audit
+visionaudit scan ./dataset --quality --report-dir ./json-only --report-format json
+visionaudit scan ./dataset --report-dir ./tables --report-format csv --report-format html
+```
+
+Outputs are described in [Report and API reference](docs/reports-api.md).
+Reports carry module coverage states (disabled, complete or incomplete), configuration,
+version and original typed evidence. A complete analysis with zero findings is distinct
+from a disabled module or incomplete analysis. Completion describes inspection, not dataset
+quality. No arbitrary overall quality score is calculated. HTML is offline and limits each
+table to 100 rows; JSON preserves the full result.
+
+### Local REST API (optional)
+
+```bash
+python -m pip install -e ".[api]"
+export VISIONAUDIT_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+visionaudit serve --dataset-root ./datasets
+```
+
+The server listens only on `127.0.0.1:8000`. Keep the token private. The API is
+for trusted local use, not public hosting or multi-user deployment. It requires explicitly
+configured dataset root and uses only relative dataset paths beneath that root.
+All audit and capability endpoints require a bearer token. The OpenAPI schema is available at
+`http://127.0.0.1:8000/openapi.json`; there are no externally hosted documentation assets.
+
+```bash
+curl http://127.0.0.1:8000/health
+curl -H "Authorization: Bearer $VISIONAUDIT_TOKEN"   -H "Content-Type: application/json"   -d '{"dataset_path":"my-dataset","config":{"quality":{},"statistics":{}}}'   http://127.0.0.1:8000/api/v1/audits
+```
+
+Use the returned audit ID to poll status, retrieve the report and paginate findings.
+Queued/running/completed/failed states include observed regular-file count and actual
+processing stage, not estimated percentages. One job runs at a time by default; up to four
+jobs are retained in process memory. A restart clears jobs. No dataset uploads, external
+network calls, databases or accounts are necessary.
+
+See [Report and API reference](docs/reports-api.md) for endpoints, limits and security details.
+
 ## Architecture
 
 ```text
@@ -425,6 +474,8 @@ VisionAudit/
 ├── src/visionaudit/
 │   ├── __init__.py
 │   ├── __main__.py
+│   ├── api.py
+│   ├── audit.py
 │   ├── annotation_models.py
 │   ├── annotations.py
 │   ├── cli.py
@@ -436,9 +487,12 @@ VisionAudit/
 │   ├── models.py
 │   ├── quality.py
 │   ├── quality_models.py
+│   ├── reports.py
 │   ├── scanner.py
 │   └── statistics.py
 ├── tests/
+│   ├── test_api.py
+│   ├── test_reports.py
 │   ├── test_annotations.py
 │   ├── test_cli.py
 │   ├── test_duplicates.py
@@ -446,6 +500,7 @@ VisionAudit/
 │   ├── test_quality.py
 │   ├── test_scanner.py
 │   └── test_statistics.py
+├── docs/reports-api.md
 ├── pyproject.toml
 ├── LICENSE
 └── README.md
@@ -455,11 +510,14 @@ Discovery enumerates regular files; the scanner uses Pillow for metadata, verifi
 decoding. The optional quality module analyzes already decoded images using OpenCV and NumPy;
 Pydantic defines scanner, quality and duplicate result models; the duplicate module hashes the
 same loaded images and builds deterministic exact groups and a Hamming index. Typer exposes the
-CLI. No dataset pixels are retained in result models.
+CLI. The audit module validates shared configuration and wraps the existing scan result.
+Reports and the optional API consume the same result without re-running the engine.
+No dataset pixels are retained in result models.
 
 ## Development
 
 ```bash
+python -m pip install -e ".[dev,api]"
 ruff check .
 ruff format --check .
 python -m pytest
@@ -474,7 +532,7 @@ smoke checks and packaging on supported Python versions.
 - Expanded dataset statistics and quality reporting.
 - Expanded annotation formats and descriptive statistics.
 - Expanded dataset integrity checks.
-- Dataset-level audit reports, followed by a possible dashboard/API.
+- Optional interactive dashboard using the local API.
 
 ## Contributing
 
