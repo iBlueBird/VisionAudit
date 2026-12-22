@@ -1,5 +1,7 @@
 # VisionAudit
 
+**v1.0.0 release candidate · local-first**
+
 **Inspect computer vision datasets before training.**
 
 VisionAudit is an independent open-source toolkit by [BlueBird](https://github.com/iBlueBird).
@@ -7,7 +9,7 @@ VisionAudit scans local image dataset directories and reports basic metadata, fi
 skipped paths, optional first-frame image quality measurements, and opt-in exact/heuristic
 duplicate and cross-split leakage evidence, plus optional object detection annotation
 validation and descriptive dataset statistics. It exports versioned JSON, CSV and offline
-HTML reports and optionally runs an authenticated local REST API.
+HTML reports and optionally runs an authenticated local REST API with an interactive Next.js dashboard.
 
 For AI engineers, researchers and developers, checking files before training helps catch
 corrupt inputs and avoid wasting compute on unreadable images.
@@ -466,6 +468,39 @@ network calls, databases or accounts are necessary.
 
 See [Report and API reference](docs/reports-api.md) for endpoints, limits and security details.
 
+## Interactive local dashboard
+
+The optional dashboard provides the same audit engine with a responsive UI, live job
+state, paginated and searchable findings, charts from actual measurements, and JSON
+report download when the report fits API limits. It does not accept dataset uploads
+or provide a universal dataset quality score.
+
+Requires Node.js 22.18+ and npm, in addition to the Python API dependencies.
+Use two terminals with the **same** private token. Create a private, ignored environment file once:
+
+```bash
+# Terminal 1: backend (from repository root)
+python -m pip install -e ".[api]"
+mkdir -p datasets
+(umask 077; set -C; python -c 'import secrets; print("VISIONAUDIT_TOKEN=" + secrets.token_urlsafe(32))' > dashboard/.env.local)
+set -a; . dashboard/.env.local; set +a
+visionaudit serve --dataset-root ./datasets
+```
+
+In terminal 2, Next.js loads the same private token from the ignored environment file:
+
+```bash
+cd dashboard
+npm ci
+npm run build
+npm start
+```
+
+Open `http://127.0.0.1:3000`, select **New Audit**, enter a dataset-relative path,
+enable desired modules, and run the audit. Both processes bind to loopback.
+See the [Dashboard guide](docs/dashboard.md) for the complete workflow, testing and
+security configuration. See the [Changelog](CHANGELOG.md) for planned v1.0 features.
+
 ## Architecture
 
 ```text
@@ -500,7 +535,9 @@ VisionAudit/
 │   ├── test_quality.py
 │   ├── test_scanner.py
 │   └── test_statistics.py
-├── docs/reports-api.md
+├── dashboard/                  # Next.js app, server proxy, tests, lockfile
+├── docs/                       # dashboard and report/API reference
+├── CHANGELOG.md
 ├── pyproject.toml
 ├── LICENSE
 └── README.md
@@ -532,7 +569,7 @@ smoke checks and packaging on supported Python versions.
 - Expanded dataset statistics and quality reporting.
 - Expanded annotation formats and descriptive statistics.
 - Expanded dataset integrity checks.
-- Optional interactive dashboard using the local API.
+- Additional annotation formats and audit modules based on community feedback.
 
 ## Contributing
 

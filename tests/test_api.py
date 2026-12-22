@@ -346,3 +346,43 @@ def test_concurrent_jobs_preserve_warning_filters(dataset):
         assert ready(c, first)["state"] == "completed"
         assert ready(c, second)["state"] == "completed"
     assert warnings.filters == before
+
+
+def test_dashboard_filtered_views_and_configuration(client, dataset):
+    demo = dataset / "child"
+    (demo / "images" / "train").mkdir(parents=True)
+    (demo / "labels" / "train").mkdir(parents=True)
+    Image.new("RGB", (64, 32)).save(demo / "images" / "train" / "object.png")
+    (demo / "labels" / "train" / "object.txt").write_text("0 .5 .5 .2 .2\n")
+    (demo / "classes.txt").write_text("person\n")
+    config = {"annotations": {"format": "yolo", "class_file": "classes.txt"}, "statistics": {}}
+    job = submit(client, config=config).json()["audit_id"]
+    assert ready(client, job)["state"] == "completed"
+    url = f"{BASE}/{job}/findings"
+    result = client.get(f"{BASE}/{job}/results", headers=AUTH).json()
+    assert result["config"]["annotations"]["format"] == "yolo"
+    for table in ("annotation_images", "resolutions", "split_classes"):
+        response = client.get(url, headers=AUTH, params={"table": table})
+        assert response.status_code == 200 and response.json()["rows"]
+    response = client.get(
+        url,
+        headers=AUTH,
+        params={
+            "table": "images",
+            "q": "OBJECT",
+            "filter_column": "status",
+            "filter_value": "readable",
+            "limit": 1,
+        },
+    )
+    assert response.json()["next_offset"] is None
+    assert response.json()["rows"][0][0] == "images/train/object.png"
+    assert (
+        client.get(
+            url,
+            headers=AUTH,
+            params={"table": "images", "filter_column": "unknown", "filter_value": "readable"},
+        ).status_code
+        == 422
+    )
+    assert client.get(url, headers=AUTH, params={"q": "x" * 201}).status_code == 422

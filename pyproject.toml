@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "visionaudit"
-version = "0.1.0"
+version = "1.0.0"
 description = "Local dataset quality auditing for computer vision"
 readme = "README.md"
 requires-python = ">=3.11"

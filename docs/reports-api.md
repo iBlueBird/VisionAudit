@@ -181,5 +181,13 @@ not incomplete inspection. Path and directory identity checks detect many
 filesystem replacements but do not make a hostile filesystem a sandbox: e.g.
 concurrent rename-and-restore, hard links and mount aliases are not fully isolated.
 
+The optional dashboard uses the same API through a loopback-only server proxy.
+The findings endpoint additionally accepts `q` (case-insensitive text, maximum
+200 characters), `filter_column` and `filter_value` (exact textual match; provide
+both). Filtering precedes offset pagination, so results match across pages.
+Dashboard-only tables `annotation_images`, `resolutions`, and `split_classes`
+expose paginated existing evidence without altering the CSV export contract.
+Results responses expose the audit configuration even when the full report is omitted.
+
 The API is local-first; it is not a hardened internet-facing multi-tenant service.
 No datasets, annotations, original images or reports are sent to external services.

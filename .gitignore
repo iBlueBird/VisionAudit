@@ -225,3 +225,16 @@ __marimo__/
 # Default local audit output (may contain private dataset-relative filenames).
 reports/
 .visionaudit-*/
+
+# Local Next.js dashboard output and secrets
+dashboard/node_modules/
+dashboard/.next/
+dashboard/.env*
+!dashboard/.env.example
+dashboard/playwright-report/
+dashboard/test-results/
+dashboard/tsconfig.tsbuildinfo
+dashboard/next-env.d.ts
+# The generic Python "lib/" rule must not exclude dashboard source modules.
+!dashboard/lib/
+!dashboard/lib/*.ts

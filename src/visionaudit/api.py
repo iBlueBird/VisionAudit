@@ -9,6 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
@@ -20,6 +21,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from visionaudit.audit import AuditConfig, AuditReport, run_audit
+from visionaudit.extended_models import ExtendedScanResult
 from visionaudit.reports import TABLES, rows, summary
 from visionaudit.scanner import DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_PIXELS
 
@@ -36,7 +38,64 @@ Table = Literal[
     "leakage",
     "annotation_issues",
     "classes",
+    "annotation_images",
+    "resolutions",
+    "split_classes",
 ]
+
+FINDINGS_TABLES = {
+    **TABLES,
+    "annotation_images": (
+        "path",
+        "annotation_path",
+        "status",
+        "valid_objects",
+        "invalid_records",
+        "skipped_records",
+    ),
+    "resolutions": ("resolution", "images"),
+    "split_classes": (
+        "split",
+        "class_id",
+        "object_count",
+        "image_count",
+        "proportion",
+        "difference_from_overall",
+    ),
+}
+
+
+def finding_rows(report: AuditReport, table: Table):
+    """Dashboard-only additional paginated views; keep CSV contract unchanged."""
+    if table in TABLES:
+        yield from rows(report, table)
+        return
+    result = report.result
+    if not isinstance(result, ExtendedScanResult):
+        return
+    if table == "annotation_images" and result.annotations:
+        for row in result.annotations.images:
+            yield (
+                row.relative_path,
+                row.annotation_path,
+                row.status,
+                None if row.status in ("missing", "uninspected") else len(row.objects),
+                row.invalid_records,
+                row.skipped_records,
+            )
+    if table == "resolutions" and result.statistics:
+        yield from sorted(result.statistics.resolution_distribution.items())
+    if table == "split_classes" and result.statistics:
+        for split in result.statistics.splits:
+            for row in split.class_distribution or ():
+                yield (
+                    split.split,
+                    row.class_id,
+                    row.object_count,
+                    row.image_count,
+                    row.proportion,
+                    row.difference_from_overall,
+                )
 
 
 class AuditRequest(BaseModel):
@@ -78,6 +137,7 @@ class ResultsResponse(BaseModel):
     summary: dict
     report: AuditReport | None = None
     report_omitted: bool = False
+    config: AuditConfig | None = None
 
 
 @dataclass
@@ -384,7 +444,8 @@ def create_app(
             "max_result_bytes": MAX_RESULT_BYTES,
             "max_response_bytes": MAX_RESPONSE_BYTES,
             "max_page_rows": 100,
-            "findings_tables": list(TABLES),
+            "findings_tables": list(FINDINGS_TABLES),
+            "visionaudit_version": version("visionaudit"),
         }
 
     @app.post("/api/v1/audits", response_model=JobStatus, status_code=202, dependencies=auth)
@@ -401,11 +462,11 @@ def create_app(
     @app.get("/api/v1/audits/{audit_id}/results", response_model=ResultsResponse, dependencies=auth)
     def results(audit_id: str):
         report = registry().result(audit_id)
-        response = ResultsResponse(summary=summary(report), report=report)
+        response = ResultsResponse(summary=summary(report), report=report, config=report.config)
         body = response.model_dump_json().encode("utf-8")
         if len(body) > MAX_RESPONSE_BYTES:
             body = (
-                ResultsResponse(summary=summary(report), report_omitted=True)
+                ResultsResponse(summary=summary(report), report_omitted=True, config=report.config)
                 .model_dump_json()
                 .encode("utf-8")
             )
@@ -419,12 +480,28 @@ def create_app(
         table: Table = "images",
         offset: Annotated[int, Query(ge=0, le=10_000_000)] = 0,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        q: Annotated[str, Query(max_length=200)] = "",
+        filter_column: Annotated[str | None, Query(max_length=64)] = None,
+        filter_value: Annotated[str | None, Query(max_length=200)] = None,
     ):
         report = registry().result(audit_id)
-        page = list(islice(rows(report, table), offset, offset + limit + 1))
+        columns = FINDINGS_TABLES[table]
+        if (filter_column is None) != (filter_value is None) or (
+            filter_column is not None and filter_column not in columns
+        ):
+            raise HTTPException(422, "Invalid findings filter.")
+        column_index = columns.index(filter_column) if filter_column is not None else None
+
+        def matches(row):
+            if column_index is not None and str(row[column_index]) != filter_value:
+                return False
+            return not q or any(q.casefold() in str(value).casefold() for value in row)
+
+        filtered = (row for row in finding_rows(report, table) if matches(row))
+        page = list(islice(filtered, offset, offset + limit + 1))
         response = FindingsPage(
             table=table,
-            columns=TABLES[table],
+            columns=columns,
             offset=offset,
             next_offset=offset + limit if len(page) > limit else None,
             rows=page[:limit],
