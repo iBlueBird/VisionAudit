@@ -11,6 +11,8 @@ import typer
 from pydantic import ValidationError
 
 from visionaudit.annotation_models import AnnotationConfig
+from visionaudit.association import verify_association as check_association
+from visionaudit.association import write_association
 from visionaudit.audit import AuditConfig, run_audit
 from visionaudit.duplicate_models import DuplicateConfig, DuplicateScanResult, SplitConfig
 from visionaudit.extended_models import ExtendedScanResult
@@ -40,6 +42,36 @@ def main(
     ] = False,
 ) -> None:
     """VisionAudit command line."""
+
+
+@app.command()
+def associate(
+    descriptor: Annotated[Path, typer.Option(help="Local OpenDatasets descriptor JSON")],
+    report: Annotated[Path, typer.Option(help="Local full audit.json export")],
+    output: Annotated[Path, typer.Option(help="New association JSON (outside the dataset)")],
+) -> None:
+    """Bind a user-selected catalog identity to existing local audit evidence."""
+    try:
+        write_association(descriptor, report, output)
+    except (OSError, ValueError):
+        typer.echo("Error: invalid inputs or unsafe/existing association output.", err=True)
+        raise typer.Exit(2) from None
+    typer.echo("Association saved locally. This is not a dataset identity or quality certificate.")
+
+
+@app.command("verify-association")
+def verify_association_command(
+    descriptor: Annotated[Path, typer.Option(help="Retained OpenDatasets descriptor JSON")],
+    report: Annotated[Path, typer.Option(help="Local full audit.json export")],
+    association: Annotated[Path, typer.Option(help="Saved local association JSON")],
+) -> None:
+    """Verify report bytes and descriptor against their saved local association."""
+    try:
+        check_association(descriptor, report, association)
+    except (OSError, ValueError):
+        typer.echo("Error: invalid inputs or association mismatch.", err=True)
+        raise typer.Exit(2) from None
+    typer.echo("Association matches retained descriptor and report; not a quality certificate.")
 
 
 @app.command()

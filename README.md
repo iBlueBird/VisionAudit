@@ -14,6 +14,13 @@ HTML reports and optionally runs an authenticated local REST API with an interac
 For AI engineers, researchers and developers, checking files before training helps catch
 corrupt inputs and avoid wasting compute on unreadable images.
 
+## Optional OpenDatasets workflow
+
+Discover datasets through [OpenDatasets](https://ibluebird.github.io/OpenDatasets/) and audit
+appropriately authorized local copies with VisionAudit. Read the [local integration guide](docs/opendatasets-integration.md)
+for supported formats, safe CLI examples and optional report/catalog identity association. Catalog
+metadata is not evidence of actual dataset quality; no dataset download or upload is performed.
+
 ## Requirements and installation
 
 - Python 3.11+
