@@ -21,6 +21,13 @@ appropriately authorized local copies with VisionAudit. Read the [local integrat
 for supported formats, safe CLI examples and optional report/catalog identity association. Catalog
 metadata is not evidence of actual dataset quality; no dataset download or upload is performed.
 
+## Start here
+
+- [Reproducible synthetic audit](docs/research-quickstart.md): run a tiny local YOLO audit and inspect evidence without downloading data.
+- [Contributor guide](CONTRIBUTING.md) and [starter tasks](docs/community.md): choose a focused, testable contribution.
+- [Citation guidance](docs/research-quickstart.md#citing-the-tool): cite the exact source revision and the original dataset separately.
+- [Security and privacy policy](SECURITY.md): supported use, reporting and limitations.
+
 ## Requirements and installation
 
 - Python 3.11+
@@ -580,9 +587,10 @@ smoke checks and packaging on supported Python versions.
 
 ## Contributing
 
-Contributions are welcome: open an issue to discuss a reproducible bug or proposed change,
-use synthetic images in tests, and run lint and tests before opening a pull request.
-Do not attach private datasets or reports containing identifying filenames.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for setup, test commands,
+maintainer review and evidence requirements; use the [community guide](docs/community.md)
+for proposed starter tasks. Report vulnerabilities according to [SECURITY.md](SECURITY.md),
+not in public issues. Do not attach private datasets or reports containing identifying filenames.
 
 ## License
 
