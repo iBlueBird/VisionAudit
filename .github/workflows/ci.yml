@@ -33,6 +33,8 @@ jobs:
         run: |
           visionaudit --help
           visionaudit --version
+      - name: Reproduce synthetic audit
+        run: python examples/synthetic_audit.py
       - name: Build distributions
         run: python -m build
 
