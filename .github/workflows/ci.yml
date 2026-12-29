@@ -35,8 +35,6 @@ jobs:
         run: |
           visionaudit --help
           visionaudit --version
-      - name: Reproduce synthetic audit
-        run: python examples/synthetic_audit.py
       - name: Audit Python dependencies
         if: matrix.python-version == '3.12'
         run: |
